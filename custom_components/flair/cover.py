@@ -1,6 +1,7 @@
 """Cover platform for Flair integration."""
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from flairaio.model import Room, Structure, Vent
@@ -15,9 +16,43 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, LOGGER
 from .coordinator import FlairDataUpdateCoordinator
+
+# --- Read-after-write staleness guard --------------------------------------
+# Flair's cloud API does not guarantee a GET immediately following a
+# percent-open POST reflects that write yet (observed lag: seconds up to
+# 60+ minutes at the integration's normal poll interval). Because this
+# entity issues an immediate coordinator refresh right after every write
+# (see async_open_cover_tilt / async_close_cover_tilt /
+# async_set_cover_tilt_position below), that refresh — or even the next
+# regularly scheduled 15s poll — can race the backend's own write
+# propagation and return the OLD pre-write value. Left unguarded, the
+# coordinator's data update then overwrites our optimistic local state via
+# async_write_ha_state(), so the entity briefly (and with NO service-call
+# context in the logbook — it looks like nobody touched it) reports the
+# vent snapped back to its previous position seconds after being commanded.
+#
+# Downstream, an AppDaemon-based vent controller (smart_vent_controller.py)
+# listens for exactly these state changes and — because they have no
+# associated service call — misidentifies them as the user manually moving
+# the vent via the HA UI, then locks that WRONG (stale) position for up to
+# an hour via a manual-override hold. That compounded failure is what
+# actually starves a room of airflow: a room the controller believes it
+# just pinned open at 100% sits closed for up to 60 minutes.
+#
+# Fix: hold our own locally-commanded target as the source of truth for
+# PENDING_HOLD_SECONDS after every write. Any coordinator data that
+# diverges from the target during that window is treated as a stale read
+# and ignored; the entity keeps reporting the position we actually
+# commanded. Once the coordinator's data catches up (matches our target),
+# the hold releases immediately and coordinator data becomes authoritative
+# again — so genuine external changes (Flair app, another integration,
+# eventual backend convergence) are never permanently masked, only
+# bridged past the known staleness window.
+PENDING_HOLD_SECONDS = 90
 
 
 async def async_setup_entry(
@@ -51,6 +86,9 @@ class FlairVent(CoordinatorEntity, CoverEntity):
         super().__init__(coordinator)
         self.vent_id = vent_id
         self.structure_id = structure_id
+        # See PENDING_HOLD_SECONDS docstring above.
+        self._pending_target: int | None = None
+        self._pending_until = None
 
     @property
     def vent_data(self) -> Vent:
@@ -123,20 +161,54 @@ class FlairVent(CoordinatorEntity, CoverEntity):
 
         return 'mdi:air-filter'
 
+    def _effective_percent_open(self) -> int:
+        """Return percent-open, preferring an unexpired locally-commanded
+        target over a coordinator read that diverges from it (see
+        PENDING_HOLD_SECONDS docstring at module scope for why).
+        """
+
+        actual = self.vent_data.attributes['percent-open']
+
+        if self._pending_target is None:
+            return actual
+
+        if dt_util.utcnow() >= self._pending_until:
+            # Hold expired — trust the coordinator again even if it never
+            # converged, so a genuine external change isn't masked forever.
+            self._pending_target = None
+            self._pending_until = None
+            return actual
+
+        if actual == self._pending_target:
+            # Cloud has converged on our write — release the hold early.
+            self._pending_target = None
+            self._pending_until = None
+            return actual
+
+        # Still diverged and hold hasn't expired: this is almost certainly
+        # a stale read racing our own recent write. Keep reporting what we
+        # actually commanded.
+        return self._pending_target
+
+    def _arm_pending(self, target: int) -> None:
+        """Start (or restart) the staleness-guard hold for a just-issued write."""
+
+        self._pending_target = target
+        self._pending_until = dt_util.utcnow() + timedelta(
+            seconds=PENDING_HOLD_SECONDS
+        )
+
     @property
     def is_closed(self) -> bool:
         """Return true if vent percent open is zero."""
 
-        if self.vent_data.attributes['percent-open'] == 0:
-            return True
-        else:
-            return False
+        return self._effective_percent_open() == 0
 
     @property
     def current_cover_tilt_position(self) -> int:
         """Return the current percent open."""
 
-        return self.vent_data.attributes['percent-open']
+        return self._effective_percent_open()
 
     @property
     def supported_features(self) -> int:
@@ -159,6 +231,7 @@ class FlairVent(CoordinatorEntity, CoverEntity):
         attributes = self.set_attributes(100)
         await self.coordinator.client.update('vents', self.vent_data.id, attributes=attributes, relationships={})
         self.vent_data.attributes['percent-open'] = 100
+        self._arm_pending(100)
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
@@ -175,6 +248,7 @@ class FlairVent(CoordinatorEntity, CoverEntity):
         attributes = self.set_attributes(0)
         await self.coordinator.client.update('vents', self.vent_data.id, attributes=attributes, relationships={})
         self.vent_data.attributes['percent-open'] = 0
+        self._arm_pending(0)
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
@@ -197,6 +271,7 @@ class FlairVent(CoordinatorEntity, CoverEntity):
             attributes = self.set_attributes(50)
             await self.coordinator.client.update('vents', self.vent_data.id, attributes=attributes, relationships={})
             self.vent_data.attributes['percent-open'] = 50
+            self._arm_pending(50)
             self.async_write_ha_state()
             await self.coordinator.async_request_refresh()
 
